@@ -21,7 +21,6 @@ REFRESH_TOKEN = os.environ["GOOGLE_REFRESH_TOKEN"]
 BSKY_HANDLE = os.environ["BSKY_HANDLE"]
 BSKY_PASSWORD = os.environ["BSKY_PASSWORD"]
 
-# Structured output schema for Gemini
 class ArticleOutput(BaseModel):
     blog_title: str
     blog_html: str
@@ -66,9 +65,9 @@ def generate_content(news_item):
     - bluesky_post: A punchy, engaging social media teaser under 220 characters with 2 hashtags (do NOT include the URL in this text, it will be attached as a link card).
     - card_description: A 1-sentence preview summary under 120 characters.
     """
-    
-   models_to_try = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
-    
+
+    models_to_try = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+
     for model_name in models_to_try:
         try:
             print(f"Trying model: {model_name}...")
@@ -85,7 +84,7 @@ def generate_content(news_item):
         except Exception as e:
             print(f"Model {model_name} failed ({e}). Switching to backup...")
             time.sleep(3)
-            
+
     raise RuntimeError("All Gemini models are temporarily busy. Will retry on next scheduled run.")
 
 def publish_to_blogger(article):
@@ -98,7 +97,7 @@ def publish_to_blogger(article):
         scopes=["https://www.googleapis.com/auth/blogger"]
     )
     service = build("blogger", "v3", credentials=creds)
-    
+
     body = {
         "kind": "blogger#post",
         "blog": {"id": BLOG_ID},
@@ -106,15 +105,14 @@ def publish_to_blogger(article):
         "content": article["blog_html"],
         "labels": article["tags"]
     }
-    
+
     post = service.posts().insert(blogId=BLOG_ID, body=body, isDraft=False).execute()
     return post["url"]
 
 def post_to_bluesky(article, blog_url):
     client = Client()
     client.login(BSKY_HANDLE, BSKY_PASSWORD)
-    
-    # Attach clickable website link card embed
+
     embed_external = models.AppBskyEmbedExternal.Main(
         external=models.AppBskyEmbedExternal.External(
             title=article["blog_title"],
@@ -122,7 +120,7 @@ def post_to_bluesky(article, blog_url):
             uri=blog_url,
         )
     )
-    
+
     client.send_post(
         text=article["bluesky_post"],
         embed=embed_external
@@ -131,20 +129,20 @@ def post_to_bluesky(article, blog_url):
 def main():
     posted_links = get_posted_links()
     news_item = fetch_latest_news(posted_links)
-    
+
     if not news_item:
         print("No new stories found.")
         return
 
     print(f"Processing: {news_item['title']}")
     article = generate_content(news_item)
-    
+
     live_url = publish_to_blogger(article)
     print(f"Published to Blogger: {live_url}")
-    
+
     post_to_bluesky(article, live_url)
     print("Posted to Bluesky!")
-    
+
     save_posted_link(news_item["link"])
 
 if __name__ == "__main__":
