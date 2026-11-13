@@ -1,5 +1,6 @@
 import os
 import json
+import time
 import feedparser
 from pydantic import BaseModel
 from google import genai
@@ -66,16 +67,26 @@ def generate_content(news_item):
     - card_description: A 1-sentence preview summary under 120 characters.
     """
     
-    response = client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=ArticleOutput,
-            temperature=0.7,
-        ),
-    )
-    return json.loads(response.text)
+   models_to_try = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+    
+    for model_name in models_to_try:
+        try:
+            print(f"Trying model: {model_name}...")
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=ArticleOutput,
+                    temperature=0.7,
+                ),
+            )
+            return json.loads(response.text)
+        except Exception as e:
+            print(f"Model {model_name} failed ({e}). Switching to backup...")
+            time.sleep(3)
+            
+    raise RuntimeError("All Gemini models are temporarily busy. Will retry on next scheduled run.")
 
 def publish_to_blogger(article):
     creds = Credentials(
