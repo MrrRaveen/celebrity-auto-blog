@@ -1,0 +1,140 @@
+import os
+import json
+import feedparser
+from pydantic import BaseModel
+from google import genai
+from google.genai import types
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from atproto import Client, models
+
+# --- CONFIGURATION ---
+RSS_URL = "https://news.google.com/rss/headlines/section/topic/ENTERTAINMENT?hl=en-US&gl=US&ceid=US:en"
+HISTORY_FILE = "posted.txt"
+
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+BLOG_ID = os.environ["BLOGGER_BLOG_ID"]
+CLIENT_ID = os.environ["GOOGLE_CLIENT_ID"]
+CLIENT_SECRET = os.environ["GOOGLE_CLIENT_SECRET"]
+REFRESH_TOKEN = os.environ["GOOGLE_REFRESH_TOKEN"]
+BSKY_HANDLE = os.environ["BSKY_HANDLE"]
+BSKY_PASSWORD = os.environ["BSKY_PASSWORD"]
+
+# Structured output schema for Gemini
+class ArticleOutput(BaseModel):
+    blog_title: str
+    blog_html: str
+    tags: list[str]
+    bluesky_post: str
+    card_description: str
+
+def get_posted_links():
+    if not os.path.exists(HISTORY_FILE):
+        return set()
+    with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+        return set(line.strip() for line in f if line.strip())
+
+def save_posted_link(link):
+    with open(HISTORY_FILE, "a", encoding="utf-8") as f:
+        f.write(link + "\n")
+
+def fetch_latest_news(posted_links):
+    feed = feedparser.parse(RSS_URL)
+    for entry in feed.entries:
+        if entry.link not in posted_links:
+            return {
+                "title": entry.title,
+                "link": entry.link,
+                "summary": entry.get("summary", entry.title)
+            }
+    return None
+
+def generate_content(news_item):
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    prompt = f"""
+    You are an engaging entertainment and celebrity news writer. 
+    Rewrite the following trending news item into an original, catchy, 350-word blog post.
+    
+    Source Headline: {news_item['title']}
+    Source Snippet: {news_item['summary']}
+    
+    Requirements:
+    - blog_title: Catchy, click-worthy headline (no clickbait lies).
+    - blog_html: Clean HTML using <h2>, <p>, and <ul>/<li> tags. Do NOT include <h1> or <html>/<body> wrappers. Add a "Why Fans Are Talking" section with commentary.
+    - tags: 3 to 5 relevant celebrity/entertainment tags.
+    - bluesky_post: A punchy, engaging social media teaser under 220 characters with 2 hashtags (do NOT include the URL in this text, it will be attached as a link card).
+    - card_description: A 1-sentence preview summary under 120 characters.
+    """
+    
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=ArticleOutput,
+            temperature=0.7,
+        ),
+    )
+    return json.loads(response.text)
+
+def publish_to_blogger(article):
+    creds = Credentials(
+        token=None,
+        refresh_token=REFRESH_TOKEN,
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=CLIENT_ID,
+        client_secret=CLIENT_SECRET,
+        scopes=["https://www.googleapis.com/auth/blogger"]
+    )
+    service = build("blogger", "v3", credentials=creds)
+    
+    body = {
+        "kind": "blogger#post",
+        "blog": {"id": BLOG_ID},
+        "title": article["blog_title"],
+        "content": article["blog_html"],
+        "labels": article["tags"]
+    }
+    
+    post = service.posts().insert(blogId=BLOG_ID, body=body, isDraft=False).execute()
+    return post["url"]
+
+def post_to_bluesky(article, blog_url):
+    client = Client()
+    client.login(BSKY_HANDLE, BSKY_PASSWORD)
+    
+    # Attach clickable website link card embed
+    embed_external = models.AppBskyEmbedExternal.Main(
+        external=models.AppBskyEmbedExternal.External(
+            title=article["blog_title"],
+            description=article["card_description"],
+            uri=blog_url,
+        )
+    )
+    
+    client.send_post(
+        text=article["bluesky_post"],
+        embed=embed_external
+    )
+
+def main():
+    posted_links = get_posted_links()
+    news_item = fetch_latest_news(posted_links)
+    
+    if not news_item:
+        print("No new stories found.")
+        return
+
+    print(f"Processing: {news_item['title']}")
+    article = generate_content(news_item)
+    
+    live_url = publish_to_blogger(article)
+    print(f"Published to Blogger: {live_url}")
+    
+    post_to_bluesky(article, live_url)
+    print("Posted to Bluesky!")
+    
+    save_posted_link(news_item["link"])
+
+if __name__ == "__main__":
+    main()
