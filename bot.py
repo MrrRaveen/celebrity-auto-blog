@@ -29,7 +29,8 @@ class ArticleOutput(BaseModel):
     tags: list[str]
     bluesky_post: str
     card_description: str
-    image_search_keyword: str
+    celebrity_name: str
+    fallback_keyword: str
 
 def get_posted_links():
     if not os.path.exists(HISTORY_FILE):
@@ -52,23 +53,55 @@ def fetch_latest_news(posted_links):
             }
     return None
 
-def fetch_free_image(keyword):
-    """Searches Unsplash for a free royalty-free photo"""
-    url = f"https://api.unsplash.com/search/photos?query={keyword}&client_id={UNSPLASH_API_KEY}&per_page=1"
+def fetch_real_celebrity_image(celebrity_name, fallback_keyword):
+    """1. Tries Wikimedia Commons for a real photo of the celebrity. 2. Falls back to landscape Unsplash."""
+    headers = {"User-Agent": "CelebrityNewsBot/1.0 (https://denniss-celebrity-news.blogspot.com)"}
     
+    # Step 1: Search Wikimedia Commons for the actual celebrity/person
+    if celebrity_name and celebrity_name.lower() != "none":
+        try:
+            wiki_url = "https://commons.wikimedia.org/w/api.php"
+            params = {
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": f"filetype:bitmap {celebrity_name}",
+                "gsrnamespace": 6,  # File namespace
+                "gsrlimit": 5,
+                "prop": "imageinfo",
+                "iiprop": "url|size",
+                "iiurlwidth": 1000,
+                "format": "json"
+            }
+            resp = requests.get(wiki_url, params=params, headers=headers, timeout=10).json()
+            pages = resp.get("query", {}).get("pages", {})
+            
+            for page_id in pages:
+                info = pages[page_id].get("imageinfo", [{}])[0]
+                thumb_url = info.get("thumburl") or info.get("url")
+                # Ensure it's a valid photo format (skip PDFs, SVGs, or tiny icons)
+                if thumb_url and any(thumb_url.lower().endswith(ext) for ext in [".jpg", ".jpeg", ".png"]):
+                    img_resp = requests.get(thumb_url, headers=headers, timeout=10)
+                    if img_resp.status_code == 200 and len(img_resp.content) < 950000:
+                        print(f"Found real Wikimedia photo for {celebrity_name}!")
+                        return thumb_url, img_resp.content
+        except Exception as e:
+            print(f"Wikimedia search failed: {e}")
+
+    # Step 2: Fallback to landscape Unsplash photo
+    print(f"Using landscape Unsplash fallback for: {fallback_keyword}")
+    unsplash_url = f"https://api.unsplash.com/search/photos?query={fallback_keyword}&orientation=landscape&client_id={UNSPLASH_API_KEY}&per_page=1"
     try:
-        response = requests.get(url)
-        data = response.json()
+        data = requests.get(unsplash_url, timeout=10).json()
         if data.get("results"):
             photo_url = data["results"][0]["urls"]["regular"]
-            img_bytes = requests.get(photo_url).content
+            img_bytes = requests.get(photo_url, timeout=10).content
             return photo_url, img_bytes
     except Exception as e:
-        print(f"Image fetch failed: {e}")
-    
-    # Fallback default generic entertainment image
-    fallback_url = "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=1080"
-    return fallback_url, requests.get(fallback_url).content
+        print(f"Unsplash fetch failed: {e}")
+
+    # Step 3: Emergency default landscape image
+    default_url = "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=1080"
+    return default_url, requests.get(default_url).content
 
 def generate_content(news_item):
     client = genai.Client(api_key=GEMINI_API_KEY)
@@ -85,7 +118,8 @@ def generate_content(news_item):
     - tags: 3 to 5 relevant celebrity/entertainment tags.
     - bluesky_post: A punchy, engaging social media teaser under 220 characters with 2 hashtags (do NOT include the URL in this text, it will be attached as a link card).
     - card_description: A 1-sentence preview summary under 120 characters.
-    - image_search_keyword: 2 or 3 simple English words to find a relevant stock photo on Unsplash (e.g., "red carpet event", "concert stage", "celebrity").
+    - celebrity_name: The full name of the main celebrity, actor, athlete, or musician in this story (e.g., "Sam Hartman" or "Taylor Swift"). If there is no specific person, return "None".
+    - fallback_keyword: 2 simple English words for a landscape stock photo if the celebrity photo isn't found (e.g., "red carpet", "movie premiere", "football stadium").
     """
 
     models_to_try = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
@@ -137,7 +171,7 @@ def publish_to_blogger(article, image_url):
 def post_to_bluesky(article, blog_url, image_bytes):
     for attempt in range(1, 4):
         try:
-            print(f"Posting to Bluesky with image (attempt {attempt}/3)...")
+            print(f"Posting to Bluesky with link card + image (attempt {attempt}/3)...")
             custom_request = Request(timeout=30.0)
             client = Client(request=custom_request)
             client.login(BSKY_HANDLE, BSKY_PASSWORD)
@@ -177,8 +211,8 @@ def main():
     print(f"Processing: {news_item['title']}")
     article = generate_content(news_item)
 
-    print(f"Fetching free image for keyword: {article['image_search_keyword']}")
-    image_url, image_bytes = fetch_free_image(article['image_search_keyword'])
+    print(f"Searching real photo for: {article['celebrity_name']}")
+    image_url, image_bytes = fetch_real_celebrity_image(article['celebrity_name'], article['fallback_keyword'])
 
     live_url = publish_to_blogger(article, image_url)
     print(f"Published to Blogger with Image: {live_url}")
