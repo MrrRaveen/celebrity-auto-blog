@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import requests
 import feedparser
 from pydantic import BaseModel
 from google import genai
@@ -20,6 +21,7 @@ CLIENT_SECRET = os.environ["GOOGLE_CLIENT_SECRET"]
 REFRESH_TOKEN = os.environ["GOOGLE_REFRESH_TOKEN"]
 BSKY_HANDLE = os.environ["BSKY_HANDLE"]
 BSKY_PASSWORD = os.environ["BSKY_PASSWORD"]
+UNSPLASH_API_KEY = os.environ["UNSPLASH_API_KEY"]
 
 class ArticleOutput(BaseModel):
     blog_title: str
@@ -27,6 +29,7 @@ class ArticleOutput(BaseModel):
     tags: list[str]
     bluesky_post: str
     card_description: str
+    image_search_keyword: str
 
 def get_posted_links():
     if not os.path.exists(HISTORY_FILE):
@@ -49,6 +52,24 @@ def fetch_latest_news(posted_links):
             }
     return None
 
+def fetch_free_image(keyword):
+    """Searches Unsplash for a free royalty-free photo"""
+    url = f"https://api.unsplash.com/search/photos?query={keyword}&client_id={UNSPLASH_API_KEY}&per_page=1"
+    
+    try:
+        response = requests.get(url)
+        data = response.json()
+        if data.get("results"):
+            photo_url = data["results"][0]["urls"]["regular"]
+            img_bytes = requests.get(photo_url).content
+            return photo_url, img_bytes
+    except Exception as e:
+        print(f"Image fetch failed: {e}")
+    
+    # Fallback default generic entertainment image
+    fallback_url = "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=1080"
+    return fallback_url, requests.get(fallback_url).content
+
 def generate_content(news_item):
     client = genai.Client(api_key=GEMINI_API_KEY)
     prompt = f"""
@@ -64,6 +85,7 @@ def generate_content(news_item):
     - tags: 3 to 5 relevant celebrity/entertainment tags.
     - bluesky_post: A punchy, engaging social media teaser under 220 characters with 2 hashtags (do NOT include the URL in this text, it will be attached as a link card).
     - card_description: A 1-sentence preview summary under 120 characters.
+    - image_search_keyword: 2 or 3 simple English words to find a relevant stock photo on Unsplash (e.g., "red carpet event", "concert stage", "celebrity").
     """
 
     models_to_try = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
@@ -85,9 +107,9 @@ def generate_content(news_item):
             print(f"Model {model_name} failed ({e}). Switching to backup...")
             time.sleep(3)
 
-    raise RuntimeError("All Gemini models are temporarily busy. Will retry on next scheduled run.")
+    raise RuntimeError("All Gemini models are temporarily busy.")
 
-def publish_to_blogger(article):
+def publish_to_blogger(article, image_url):
     creds = Credentials(
         token=None,
         refresh_token=REFRESH_TOKEN,
@@ -98,32 +120,38 @@ def publish_to_blogger(article):
     )
     service = build("blogger", "v3", credentials=creds)
 
+    image_html = f'<div style="text-align: center; margin-bottom: 20px;"><img src="{image_url}" alt="{article["blog_title"]}" style="max-width: 100%; height: auto; border-radius: 8px;" /></div>'
+    full_content = image_html + article["blog_html"]
+
     body = {
         "kind": "blogger#post",
         "blog": {"id": BLOG_ID},
         "title": article["blog_title"],
-        "content": article["blog_html"],
+        "content": full_content,
         "labels": article["tags"]
     }
 
     post = service.posts().insert(blogId=BLOG_ID, body=body, isDraft=False).execute()
     return post["url"]
 
-def post_to_bluesky(article, blog_url):
-    # Increase timeout from 5s default to 30s and retry up to 3 times
+def post_to_bluesky(article, blog_url, image_bytes):
     for attempt in range(1, 4):
         try:
-            print(f"Posting to Bluesky (attempt {attempt}/3)...")
+            print(f"Posting to Bluesky with image (attempt {attempt}/3)...")
             custom_request = Request(timeout=30.0)
             client = Client(request=custom_request)
             client.login(BSKY_HANDLE, BSKY_PASSWORD)
 
-            embed_external = models.AppBskyEmbedExternal.Main(
-                external=models.AppBskyEmbedExternal.External(
-                    title=article["blog_title"],
-                    description=article["card_description"],
-                    uri=blog_url,
-                )
+            upload_resp = client.upload_blob(image_bytes)
+            img_blob = upload_resp.blob
+
+            embed_external = models.AppBskyEmbedImages.Main(
+                images=[
+                    models.AppBskyEmbedImages.Image(
+                        image=img_blob,
+                        alt=article["blog_title"]
+                    )
+                ]
             )
 
             client.send_post(
@@ -136,7 +164,7 @@ def post_to_bluesky(article, blog_url):
             if attempt < 3:
                 time.sleep(5)
             else:
-                print("Warning: Bluesky timed out after 3 attempts, skipping social post so Blogger history still saves.")
+                print("Skipping Bluesky social post after 3 timeouts.")
 
 def main():
     posted_links = get_posted_links()
@@ -149,13 +177,15 @@ def main():
     print(f"Processing: {news_item['title']}")
     article = generate_content(news_item)
 
-    live_url = publish_to_blogger(article)
-    print(f"Published to Blogger: {live_url}")
+    print(f"Fetching free image for keyword: {article['image_search_keyword']}")
+    image_url, image_bytes = fetch_free_image(article['image_search_keyword'])
 
-    # Save link immediately after Blogger succeeds so it never double-posts to Blogger
+    live_url = publish_to_blogger(article, image_url)
+    print(f"Published to Blogger with Image: {live_url}")
+
     save_posted_link(news_item["link"])
 
-    post_to_bluesky(article, live_url)
+    post_to_bluesky(article, live_url, image_bytes)
     print("Done!")
 
 if __name__ == "__main__":
