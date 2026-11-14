@@ -7,7 +7,7 @@ from google import genai
 from google.genai import types
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
-from atproto import Client, models
+from atproto import Client, Request, models
 
 # --- CONFIGURATION ---
 RSS_URL = "https://news.google.com/rss/headlines/section/topic/ENTERTAINMENT?hl=en-US&gl=US&ceid=US:en"
@@ -110,21 +110,33 @@ def publish_to_blogger(article):
     return post["url"]
 
 def post_to_bluesky(article, blog_url):
-    client = Client()
-    client.login(BSKY_HANDLE, BSKY_PASSWORD)
+    # Increase timeout from 5s default to 30s and retry up to 3 times
+    for attempt in range(1, 4):
+        try:
+            print(f"Posting to Bluesky (attempt {attempt}/3)...")
+            custom_request = Request(timeout=30.0)
+            client = Client(request=custom_request)
+            client.login(BSKY_HANDLE, BSKY_PASSWORD)
 
-    embed_external = models.AppBskyEmbedExternal.Main(
-        external=models.AppBskyEmbedExternal.External(
-            title=article["blog_title"],
-            description=article["card_description"],
-            uri=blog_url,
-        )
-    )
+            embed_external = models.AppBskyEmbedExternal.Main(
+                external=models.AppBskyEmbedExternal.External(
+                    title=article["blog_title"],
+                    description=article["card_description"],
+                    uri=blog_url,
+                )
+            )
 
-    client.send_post(
-        text=article["bluesky_post"],
-        embed=embed_external
-    )
+            client.send_post(
+                text=article["bluesky_post"],
+                embed=embed_external
+            )
+            return
+        except Exception as e:
+            print(f"Bluesky attempt {attempt} failed: {e}")
+            if attempt < 3:
+                time.sleep(5)
+            else:
+                print("Warning: Bluesky timed out after 3 attempts, skipping social post so Blogger history still saves.")
 
 def main():
     posted_links = get_posted_links()
@@ -140,10 +152,11 @@ def main():
     live_url = publish_to_blogger(article)
     print(f"Published to Blogger: {live_url}")
 
-    post_to_bluesky(article, live_url)
-    print("Posted to Bluesky!")
-
+    # Save link immediately after Blogger succeeds so it never double-posts to Blogger
     save_posted_link(news_item["link"])
+
+    post_to_bluesky(article, live_url)
+    print("Done!")
 
 if __name__ == "__main__":
     main()
