@@ -143,15 +143,15 @@ def post_to_bluesky(article, blog_url, image_bytes):
             client.login(BSKY_HANDLE, BSKY_PASSWORD)
 
             upload_resp = client.upload_blob(image_bytes)
-            img_blob = upload_resp.blob
+            thumb_blob = upload_resp.blob
 
-            embed_external = models.AppBskyEmbedImages.Main(
-                images=[
-                    models.AppBskyEmbedImages.Image(
-                        image=img_blob,
-                        alt=article["blog_title"]
-                    )
-                ]
+            embed_external = models.AppBskyEmbedExternal.Main(
+                external=models.AppBskyEmbedExternal.External(
+                    title=article["blog_title"],
+                    description=article["card_description"],
+                    uri=blog_url,
+                    thumb=thumb_blob,
+                )
             )
 
             client.send_post(
